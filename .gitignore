@@ -1,0 +1,8 @@
+/@docs/
+/output/
+*.o
+*.exe
+__pycache__/
+/aeb_controller
+/sensor_sim
+/vcan_resmgr
