@@ -14,6 +14,8 @@ When radar distance falls below **1,200 cm** and speed exceeds **20 km/h**, the 
 
 **Fast path:** with a configured QNX guest already running, run `powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1`, open **http://127.0.0.1:8080**, then run `python scripts/verify_scenarios.py` in a second terminal while the dashboard is idle. Detailed prerequisites and overrides appear below.
 
+> **Project story:** Read [ABOUT.md](ABOUT.md) for the author's narrative overview—its inspiration, architecture story, challenges, and takeaways. This README provides the measured results and technical scope.
+
 For a three-minute review: show the architecture, run Idle → 4 stress threads → Malformed DLC → Sensor dropout, then compare the benchmark tables and explain the virtualization limits.
 
 ## Repository walkthrough
