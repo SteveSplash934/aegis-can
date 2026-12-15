@@ -1,22 +1,34 @@
 # AEGIS-CAN
 
-**A QNX Neutrino 8.0 microkernel autonomous emergency braking demonstrator**, built in C with a virtual CAN resource manager, native synchronous IPC, and a dependency-free Python telemetry dashboard.
+AEGIS-CAN is a QNX Neutrino 8.0 autonomous emergency braking demonstrator built in C. It connects a user-space virtual CAN resource manager, a priority-scheduled controller, and a dependency-free Python telemetry dashboard. For the project background, design tradeoffs, and development challenges, see [ABOUT.md](ABOUT.md).
 
 When radar distance falls below **1,200 cm** and speed exceeds **20 km/h**, the controller writes a **100% brake command** to the virtual bus. Otherwise it writes 0%. Every successful exchange verifies the actuator frame and exposes device counters.
 
-## Judge's quick review
+**Scope:** measurements come from QNX 8.0 on two-vCPU Windows QEMU TCG. They describe virtual command delivery under emulation, not bare-metal timing bounds or physical braking. The project is a software demonstrator, not an ASIL-certified vehicle system.
+
+## Quickstart
+
+With a configured QNX guest running, launch from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1
+```
+
+Open **http://127.0.0.1:8080**. To verify all four scenarios, run this in a second terminal while the dashboard is idle:
+
+```powershell
+python scripts/verify_scenarios.py
+```
+
+The runner builds, deploys, restarts the guest services, and checks two samples before opening the HTTP server. Build prerequisites and configuration overrides are below.
+
+## Key highlights
 
 - **Architecture:** three isolated QNX processes, a user-space virtual device, synchronous native IPC, and a host-only visualizer.
 - **Scheduling:** FIFO priorities **62 / 50 / 45** for controller / radar producer / resource manager; background stress workers use **SCHED_OTHER 8**.
 - **Missing-data response:** a **150 ms** stale-radar deadline emits one **50%** virtual brake command, records a watchdog trip, and recovers on fresh valid radar.
-- **Measured improvement:** four-worker mean **104.267 → 3.077 ms**, p95 **202.596 → 7.052 ms** in the recorded before/after comparison. These are QEMU measurements, not certified timing bounds.
+- **Priority isolation:** four-worker mean latency fell from **104.27 to 3.08 ms**, with p95 falling from **202.60 to 7.05 ms**.
 - **Demo proof:** all four scenarios pass exact counter checks; malformed DLC is rejected and dropout produces verified failsafe frames.
-
-**Fast path:** with a configured QNX guest already running, run `powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1`, open **http://127.0.0.1:8080**, then run `python scripts/verify_scenarios.py` in a second terminal while the dashboard is idle. Detailed prerequisites and overrides appear below.
-
-> **Project story:** Read [ABOUT.md](ABOUT.md) for the author's narrative overview—its inspiration, architecture story, challenges, and takeaways. This README provides the measured results and technical scope.
-
-For a three-minute review: show the architecture, run Idle → 4 stress threads → Malformed DLC → Sensor dropout, then compare the benchmark tables and explain the virtualization limits.
 
 ## Repository walkthrough
 
@@ -33,15 +45,11 @@ For a three-minute review: show the architecture, run Idle → 4 stress threads 
 | `scripts/verify_scenarios.py` | Guest-target identity check and four 200-slot HTTP integration scenarios with assertions |
 | `.gitignore` | Keeps `output/`, local `@docs/`, objects, executables and Python caches out of Git |
 
-## Purpose and scope
+## Why QNX
 
 Automotive safety functions need predictable scheduling, explicit communication contracts, and fault containment. QNX places drivers and services in separate user-space processes, so a driver fault need not become a kernel fault. Native IPC and priority-aware scheduling support architectures in which critical work can be prioritized and failures isolated.
 
-Here `iofunc_*` and the resource-manager framework expose ordinary `read`, `write`, and `devctl` operations without placing project driver code in the kernel. Compared with a kernel-resident driver, this reduces the scope of a driver-process memory fault. It does not automatically restart the service, guarantee braking after a crash, or establish that other OS architectures cannot support safety-critical systems.
-
-These are useful building blocks for ASIL-oriented engineering, **not an ASIL certification of this application**. This hackathon project has no physical CAN controller, vehicle actuator, redundant safety path, or established worst-case execution-time bound. Its decision rule is intentionally simple rather than a production stopping-distance model. A 150 ms stale-radar watchdog now commands a distinct 50% virtual failsafe brake.
-
-**Measured status:** the complete functional pipeline passes on QNX 8.0. The current two-vCPU QEMU environment does **not** meet a sub-millisecond latency target, particularly under CPU stress. Results below report the actual measurements.
+`iofunc_*` and the resource-manager framework expose ordinary `read`, `write`, and `devctl` operations while keeping project driver code outside the kernel. Native IPC gives the controller an explicit request/reply path, and priority inheritance lets device services execute on behalf of higher-priority clients.
 
 ## Architecture
 
@@ -76,7 +84,7 @@ These are useful building blocks for ASIL-oriented engineering, **not an ASIL ce
                                              plots + scenario controls
 ```
 
-The sensor process is both producer and bridge: it reads the radar frame back from the device and forwards it through native IPC. This is a single-consumer FIFO demonstration, not broadcast CAN or simulated CAN arbitration. `MsgSend` blocks until the controller replies; native IPC is not claimed to be zero-copy.
+The sensor process is both producer and bridge: it reads the radar frame back from the device and forwards it through native IPC. The transport is a single-consumer FIFO rather than a broadcast/arbitrated CAN bus. `MsgSend` copies the message and blocks until the controller replies.
 
 The resource manager uses one dispatch thread to serialize ring ownership. At capacity it drops the oldest frame and increments a diagnostic counter. Empty reads return zero bytes. The normal demo drains both radar and actuator frames each cycle, so no backlog is expected.
 
@@ -115,7 +123,7 @@ No fresh radar after first valid frame:
 
 ## Protocol and diagnostics
 
-`aegis_proto.h` is the shared native ABI contract. All guest binaries must be rebuilt together. This is **not** a portable packed network serialization: C structure padding and native integer layout apply between these same-architecture processes.
+`aegis_proto.h` defines the native C ABI, including structure padding and native integer layout. Rebuild all guest binaries together when it changes.
 
 `can_frame_t` contains `uint32_t can_id`, `uint8_t dlc`, `uint8_t data[8]`, and `uint64_t ingress_ns`. The resource manager replaces the timestamp on successful write using `CLOCK_MONOTONIC`.
 
@@ -140,18 +148,18 @@ Each accepted sensor update produces **two writes and two reads**: radar plus ac
 
 ## Priority isolation and stale-sensor safety monitor
 
-Scheduling is explicitly checked: controller **FIFO 62**, radar producer/IPC thread **FIFO 50**, resource-manager dispatch **FIFO 45**, and arithmetic stress workers **SCHED_OTHER 8**. Worker creation uses explicit scheduling attributes to avoid inheriting FIFO 50; each worker also calls `pthread_setschedparam`. QNX IPC priority inheritance can temporarily elevate service execution above its base priority. These settings isolate background load within QNX, not Windows/QEMU scheduling.
+Scheduling is checked at startup: controller **FIFO 62**, radar producer/IPC thread **FIFO 50**, resource-manager dispatch **FIFO 45**, and arithmetic stress workers **SCHED_OTHER 8**. Workers use explicit scheduling attributes and call `pthread_setschedparam` on entry, avoiding accidental inheritance of FIFO 50. IPC priority inheritance can temporarily elevate service execution above its base priority.
 
-The ISO 26262-style monitoring pattern is **freshness supervision → degraded command → recovery**. It is an architectural demonstration, not a certified safety mechanism or validated deceleration policy:
+The watchdog follows **freshness supervision → degraded command → recovery**:
 
 1. The first valid radar frame arms the watchdog. Subsequent radar ingress timestamps must be strictly increasing, not future-dated, and less than 150 ms old.
 2. Before each `MsgReceive`, `TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, ...)` uses the remaining time to the last valid ingress plus 150 ms. Queries, malformed messages and connection pulses do not restart this deadline.
 3. On expiry, the controller writes one 50% actuator command, sets `watchdog_tripped=1`, increments `watchdog_trips`, and records `watchdog_age_ns` at the detection check. The monitor remains latched without repeatedly filling the ring. It stays armed after any active session, including at low speed and between demo runs.
 4. Fresh valid radar clears the degraded flag and resumes the nominal threshold rule. Cumulative trip count and last detection age remain available. A failsafe-write failure terminates the controller; a nominal-write failure returns an IPC error to the simulator. An independent recovery supervisor is not implemented.
 
-The 50% value is a distinct demonstration state, not a validated stopping policy: expiry can replace a previous 100% command with 50%. The receive timeout also does not bound blocking actuator writes or recover a failed resource manager. These require a separately justified safety design.
+Expiry replaces the previous command with 50%, including a previous 100% command. The receive timeout covers waiting for IPC; blocking actuator writes and service recovery require separate supervision.
 
-The simulator emits watchdog status even during injected dropout using telemetry queries that do not refresh radar validity. The dashboard shows HEALTHY versus DEGRADED / FAILSAFE and the commanded brake pressure. Between scenarios, the UI retains the last captured status rather than continuously monitoring the guest. The 150 ms value is a configured detection deadline, not a guaranteed physical braking response time under emulation.
+During dropout, telemetry queries continue without refreshing radar validity. The dashboard shows HEALTHY or DEGRADED / FAILSAFE with the commanded pressure. Between scenarios it retains the last captured status.
 
 ## Build on Windows
 
@@ -246,81 +254,70 @@ $scp = (Get-Command scp -CommandType Application | Select-Object -First 1).Sourc
 
 These manual examples use the default local disposable guest. For custom targets use the runner's host/port overrides. `-O` applies to SCP, not SSH. `127.0.0.1` avoids localhost IPv6 selection. For MSYS tools use `/dev/null` instead of Windows `NUL`; the scripts choose the null device according to the platform/tool path.
 
-## Captured QNX benchmarks — before priority isolation
+## Benchmarks and verification
 
-Captured December 15, 2026 on the existing two-vCPU QNX 8.0 guest. Each benchmark contains 200 accepted samples with no warm-up exclusions. p95 uses the nearest-rank method. Values are **microseconds**.
+Captured December 15, 2026. Latency runs from the resource manager's radar ingress timestamp to completion of the controller's actuator `write()`. It includes radar read-back, IPC and the decision; it excludes sensor generation, actuator read-back verification, JSON, SSH and rendering. All samples are included; p95 uses nearest rank.
 
-| Scenario | Samples | Minimum | Mean | p95 | Maximum |
-|---|---:|---:|---:|---:|---:|
-| Idle / 0 stress workers | 200 | 685.006 | 6,564.047 | 25,657.845 | 123,497.890 |
-| 4 CPU stress workers | 200 | 43,485.337 | 104,267.115 | 202,595.566 | 468,919.358 |
+### Priority Isolation Impact (200 Samples, QEMU x86_64)
 
-Both runs completed with `stats_ok=true`, exactly 400 device writes and 400 reads, and zero dropped/rejected frames. Stress workers run arithmetic loops; per-core utilization was not measured, so full CPU saturation is not asserted.
+The change isolates the critical path at FIFO **62 / 50 / 45** and moves stress workers to **SCHED_OTHER 8**. Values are **milliseconds**, shown as **mean / p95**.
 
-**Measurement boundary:** timestamp taken by the resource manager when accepting radar → controller timestamp after successful actuator `write()` return. This includes radar read-back, IPC delivery, decision, and actuator device write. It excludes sensor generation, actuator read-back verification, telemetry serialization, SSH transport, and browser rendering. It measures virtual command delivery, not physical braking.
+| Scenario | Before (`a440b57`) | After (`57ae040`) | Latest verified (`d04ea53`) |
+|---|---:|---:|---:|
+| Idle | 6.56 / 25.66 | 5.56 / 26.99 | 1.82 / 4.73 |
+| 4 stress workers | **104.27 / 202.60** | **3.08 / 7.05** | **1.58 / 4.31** |
 
-`CLOCK_MONOTONIC` removes application-level raw-TSC subtraction across vCPUs and the old `delta_cycles * 1e9` overflow. Nanosecond representation is not a claim of nanosecond accuracy. QNX FIFO priority does not bound Windows scheduling or QEMU emulation delays. The results demonstrate functionality and quantify this environment's jitter; they do not prove deterministic sub-millisecond behavior or a hard-real-time bound.
+These are three separate runs. The large stress penalty disappeared after priority isolation; idle p95 was largely unchanged in the first comparison. Host scheduling varies between runs. The four arithmetic workers generate load; per-core utilization was not measured.
 
-### Fault-injection results
+### Fault-Injection & Watchdog Verification (200 Slots per Scenario)
 
-| Scenario | Attempted slots | Accepted | Fault events | Result |
-|---|---:|---:|---:|---|
-| Malformed DLC | 80 | 72 | 8 rejected | DLC 9 every tenth slot returns `EINVAL`; no actuator generated for those frames; counters pass |
-| Sensor dropout | 80 | 60 | 20 skipped | Ten missing updates per 40 slots; pipeline resumes; counters pass |
+Latest run (`d04ea53`), through the HTTP dashboard on port 8081. Every scenario returned **`stats_ok: true`** with **zero dropped frames**.
 
-The preceding fault table describes the original implementation, which held its last command. The upgraded implementation below supersedes that behavior.
+| Scenario | Accepted | Rejected | Skipped | Failsafe frames | Verified behavior |
+|---|---:|---:|---:|---:|---|
+| Idle | 200 | 0 | 0 | 0 | Nominal threshold and actuator read-back |
+| 4 stress workers | 200 | 0 | 0 | 0 | Priority-isolated pipeline under load |
+| Malformed DLC | 180 | **20** | 0 | 0 | DLC 9 rejected with `EINVAL` |
+| Sensor dropout | 150 | 0 | **50** | **5** | 150 ms deadline triggers 50% failsafe; fresh radar restores nominal control |
 
-### After priority isolation and watchdog (200 slots per scenario)
+Status queries continue during dropout without renewing the radar deadline. Initial watchdog detection checks occurred at **155–160 ms** on the emulator. The earlier `57ae040` malformed run also recorded one watchdog frame caused by a timing gap; its latest rerun recorded none.
 
-Final verification used `scripts/verify_scenarios.py` through the HTTP dashboard against the live QNX guest. Units remain microseconds; all samples included, nearest-rank p95.
+`scripts/verify_scenarios.py` checks the threshold outputs, actuator/counter accounting, rejection counts, watchdog age ≥150 ms, trip increments, failsafe pressure and final recovery. Raw captures are kept under ignored `output/`.
 
-| Scenario | Accepted | Minimum | Mean | p95 | Maximum |
-|---|---:|---:|---:|---:|---:|
-| Idle | 200 | 586.534 | 5,557.452 | 26,992.403 | 53,573.542 |
-| 4 background stress workers | 200 | 608.043 | 3,076.694 | 7,052.118 | 57,726.890 |
-| Malformed DLC | 180 | 489.925 | 1,795.877 | 5,452.729 | 26,094.257 |
-| Sensor dropout | 150 | 468.093 | 1,717.177 | 3,187.336 | 43,939.698 |
+<details>
+<summary>Full-precision measurements and earlier verification records</summary>
 
-Stress p95 fell from **202.596 ms to 7.052 ms**, with no large stress penalty relative to this idle run. This is not a controlled hardware timing study: host load varies, stress can alter emulator scheduling, and neither run establishes a sub-ms or worst-case bound.
+Values below are microseconds, preserving the recorded precision. Columns: accepted samples, minimum, mean, p95, maximum.
 
-For video narration, the direct comparison in **milliseconds**, rounded to three decimals, is:
+```text
+Run        Scenario       n       Minimum       Mean           p95          Maximum
+a440b57    Idle           200       685.006      6564.047      25657.845     123497.890
+a440b57    Stress4        200     43485.337    104267.115     202595.566     468919.358
+57ae040    Idle           200       586.534      5557.452      26992.403      53573.542
+57ae040    Stress4        200       608.043      3076.694       7052.118      57726.890
+57ae040    Malformed      180       489.925      1795.877       5452.729      26094.257
+57ae040    Dropout        150       468.093      1717.177       3187.336      43939.698
 
-| Scenario | Before mean | After mean | Before p95 | After p95 |
-|---|---:|---:|---:|---:|
-| Idle | 6.564 | 5.557 | 25.658 | 26.992 |
-| 4 stress workers | 104.267 | 3.077 | 202.596 | 7.052 |
-
-The baseline is the `a440b57` pipeline; the after-run was captured during the `57ae040` upgrade. Do not mix these with the later portability rerun below. Native QNX hardware is the next measurement target, not a promise of a particular future latency. Windows scheduling and TCG vCPU execution remain outside QNX's priority control.
-
-All four runs passed exact accounting with **zero dropped frames**. Idle/stress each produced zero in-run failsafe frames. Malformed rejected 20 of 200 attempts and observed one asynchronous failsafe frame; timing gaps can legitimately trigger the watchdog outside deliberate dropout. Dropout skipped 50 slots, produced **five verified 50% failsafe frames**, and recovered to nominal mode after every gap. Queries continued throughout the missing-data periods, proving they did not mask stale radar. An initial validation run observed watchdog checks at 155–160 ms; emulator scheduling causes overshoot beyond the configured 150 ms deadline.
-
-To repeat integration assertions with the dashboard running:
-
-```powershell
-python scripts/verify_scenarios.py
+Latest run (d04ea53), mean / p95:
+Idle        1823.670 / 4731.249
+Stress4     1578.175 / 4305.111
+Malformed   1671.126 / 4890.835
+Dropout     1628.735 / 5704.749
 ```
 
-Assertions cover nominal threshold outputs, zero dropped frames, counter accounting, malformed rejection, five dropout trips, failsafe pressure, detection age at least 150 ms, and final recovery. Raw evidence remains under ignored `output/`.
+The two baseline latency runs each verified 400 writes and 400 reads, with no rejected or dropped frames. Baseline 80-slot fault tests accepted 72 malformed-mode frames and rejected 8; dropout accepted 60 and skipped 20. That version preceded the watchdog and held its last command during dropout.
 
-### Latest portability verification (`d04ea53`)
+The `57ae040` 200-slot fault runs accepted 180/rejected 20 in malformed mode and accepted 150/skipped 50 in dropout mode. They recorded one and five failsafe frames respectively, with counter checks passing. Initial dashboard smoke integration used 40 slots: 40 accepted for idle/stress, 36 accepted plus 4 rejected for malformed, and 30 accepted plus 10 skipped for dropout.
 
-This separate run used auto-discovered tools and HTTP port 8081 because an older dashboard occupied 8080. All scenarios had `stats_ok=true` and zero dropped frames; values below are **microseconds**.
+The latest portability run used auto-discovered tools and port 8081 because an older dashboard occupied 8080. Historical raw-cycle terminal output predates the clock fix and is excluded from these results. `CLOCK_MONOTONIC` replaced cross-vCPU raw-cycle subtraction and the overflow-prone `delta_cycles * 1e9` conversion.
 
-| Scenario | Accepted / slots | Mean | p95 | Rejected | Skipped | Failsafe frames |
-|---|---:|---:|---:|---:|---:|---:|
-| Idle | 200 / 200 | 1,823.670 | 4,731.249 | 0 | 0 | 0 |
-| 4 stress workers | 200 / 200 | 1,578.175 | 4,305.111 | 0 | 0 | 0 |
-| Malformed DLC | 180 / 200 | 1,671.126 | 4,890.835 | 20 | 0 | 0 |
-| Sensor dropout | 150 / 200 | 1,628.735 | 5,704.749 | 0 | 50 | 5 |
-
-Historical numbers are recorded observations, not values to expect on every machine. The original raw cycle-based terminal transcript predates the corrected clock measurement and is not benchmark evidence.
+</details>
 
 ## Verification and engineering lessons
 
 - All three programs cross-compiled with `-Wall -Wextra` without warnings.
 - Live guest benchmark and fault runs exited zero and verified actuator payloads plus exact counter deltas.
 - PowerShell build/deploy/restart path passed its two-sample guest smoke check.
-- Initial dashboard integration used 40 slots per scenario; the watchdog and portability verification tables above use the later 200-slot integration runs.
 - Python syntax validation passed and HTML delivery was checked. Interactive browser rendering was not part of this verification.
 - Resource-manager read replies are sent while frame storage is still valid, avoiding an iovec referring to an expired stack variable.
 - Controller handles the named-channel connection handshake and disconnect pulses, validates radar messages, and refuses to run if FIFO scheduling cannot be established.
