@@ -105,18 +105,21 @@ Prerequisites: licensed/working QNX SDP 8.0, existing bootable QNX image with au
 From the repository root in PowerShell:
 
 ```powershell
-cmd /c 'call C:\Users\iamstevesplash\qnx800\qnxsdp-env.bat >nul && make'
+$env:QNX_SDP_DIR = Join-Path $HOME 'qnx800' # adjust to your SDP installation
+cmd /d /c "call `"$env:QNX_SDP_DIR\qnxsdp-env.bat`" >nul && make"
 ```
 
 Outputs are `output/vcan_resmgr`, `output/aeb_controller`, and `output/sensor_sim`. Do not add `-lpthread`: QNX supplies pthread APIs in libc. `make clean` removes compiled outputs. Both `output/` and local engineering notes under `@docs/` are ignored by Git.
 
 ## Boot QNX
 
-The provided runner assumes existing images under `C:\qnx_target\output`. To start QEMU manually:
+The runner discovers existing images or accepts `-TargetDir` / `QNX_TARGET_DIR`. To start QEMU manually (with QEMU on PATH):
 
 ```powershell
-Set-Location C:\qnx_target
-& 'C:\Program Files\qemu\qemu-system-x86_64.exe' `
+$env:QNX_TARGET_DIR = Join-Path $HOME 'qnx_target' # adjust to your image directory
+Set-Location $env:QNX_TARGET_DIR
+$qemu = if ($env:QEMU_BIN) { $env:QEMU_BIN } else { (Get-Command qemu-system-x86_64 -CommandType Application | Select-Object -First 1).Source }
+& $qemu `
   -smp 2 -cpu max -m 1G `
   -drive file=output/disk-qemu.vmdk,if=ide,id=drv0 `
   -kernel output/ifs.bin `
@@ -138,6 +141,33 @@ Or use `-Boot` to launch the existing image first. The runner checks for an exis
 
 Open **http://127.0.0.1:8080**. Choose Idle, 4 stress threads, Malformed DLC, or Sensor dropout. Each button starts 200 nominal 50 ms release slots. Runs are serialized; controls become available again when the current run ends. Overloaded runs can take longer than 10 seconds.
 
+### Portable configuration and discovery
+
+Explicit parameters override environment defaults. No personal installation paths are required.
+
+| PowerShell parameter | Environment variable | Discovery / default |
+|---|---|---|
+| `-QnxSdpDir` | `QNX_SDP_DIR` | If `qcc` is already on PATH, use the existing environment. Otherwise find `qnxsdp-env.bat` in the override, ancestors of `QNX_HOST`, `~/qnx800`, or the system-drive root's `qnx800` directory |
+| `-QemuBin` | `QEMU_BIN` | QEMU on PATH, then the `qemu` directory under ProgramFiles / ProgramFiles(x86); needed only for `-Boot` |
+| `-TargetDir` | `QNX_TARGET_DIR` | `~/qnx_target`, system-drive root's `qnx_target`, then repository-relative `./qnx_target`; both `output/ifs.bin` and `output/disk-qemu.vmdk` must exist |
+| `-TargetHost` | `AEGIS_TARGET_HOST` | `127.0.0.1` |
+| `-TargetPort` | `AEGIS_TARGET_PORT` | `2222` (SSH port; also local QEMU forwarding port with `-Boot`) |
+| `-Port` | — | `8080` (dashboard HTTP port) |
+
+SSH/SCP resolve from PATH, then the Windows system OpenSSH directory. Python resolves as `python`, then `python3`. Missing tools produce actionable errors. `-Boot` is local-only; omit it for an already-running remote QNX guest. The PowerShell build runner targets Windows SDP; the Python dashboard and verifier also run on Linux/macOS with `ssh` on PATH and `/dev/null` handling.
+
+Both Python scripts accept `--target-host`, `--target-port` (same environment defaults as above) and `--port` (HTTP port, default 8080). The verifier uses HTTP rather than invoking SSH itself and checks that the running dashboard targets the requested guest before starting scenarios:
+
+```powershell
+$env:AEGIS_TARGET_HOST = '127.0.0.1'
+$env:AEGIS_TARGET_PORT = '2222'
+python scripts/dashboard.py --port 8080
+# In another terminal with the same target settings:
+python scripts/verify_scenarios.py --port 8080
+```
+
+Use `python3` instead where that is the installed interpreter. CLI target options override the corresponding environment variables. Custom SDP/image paths can be supplied as `-QnxSdpDir <path>` and `-TargetDir <path>`; quote paths containing spaces.
+
 The UI displays brake commands, distance/speed curves, latency jitter, p95/max, device counters, and fault-event counts. Speed is a constant 95 km/h stimulus, not a braking physics model. Raw JSONL and stderr are saved to `output/demo-<UTC>-<scenario>.*`.
 
 Use `-NoDashboard` for build/deploy/smoke verification only. Start just the dashboard with `python scripts/dashboard.py` once services are running. Ctrl+C stops the host server; an already-running finite guest scenario may continue to completion. Do not run another simulator concurrently against this single-consumer transport.
@@ -147,8 +177,8 @@ Use `-NoDashboard` for build/deploy/smoke verification only. Start just the dash
 ```powershell
 $opts = @('-F','NUL','-c','aes128-ctr','-o','MACs=hmac-sha2-256',
           '-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL')
-$ssh = 'C:\Windows\System32\OpenSSH\ssh.exe'
-$scp = 'C:\Windows\System32\OpenSSH\scp.exe'
+$ssh = (Get-Command ssh -CommandType Application | Select-Object -First 1).Source
+$scp = (Get-Command scp -CommandType Application | Select-Object -First 1).Source
 & $ssh @opts -p 2222 root@127.0.0.1 'slay -f sensor_sim; slay -f aeb_controller; slay -f vcan_resmgr; true'
 & $scp -O @opts -P 2222 output/vcan_resmgr output/aeb_controller output/sensor_sim root@127.0.0.1:/tmp/
 & $ssh @opts -p 2222 root@127.0.0.1 'chmod +x /tmp/vcan_resmgr /tmp/aeb_controller /tmp/sensor_sim; /tmp/vcan_resmgr >/tmp/vcan.log 2>&1 & sleep 1; /tmp/aeb_controller >/tmp/aeb.log 2>&1 & sleep 1; /tmp/sensor_sim --samples 200 --stress 0'
@@ -157,7 +187,7 @@ $scp = 'C:\Windows\System32\OpenSSH\scp.exe'
 & $ssh @opts -p 2222 root@127.0.0.1 '/tmp/sensor_sim --samples 80 --fault dropout'
 ```
 
-These host-key options are for the local disposable guest. `-O` applies to SCP, not SSH. `127.0.0.1` avoids localhost IPv6 selection. For MSYS tools use `/dev/null` instead of Windows `NUL`; the runner explicitly selects Windows OpenSSH.
+These manual examples use the default local disposable guest. For custom targets use the runner's host/port overrides. `-O` applies to SCP, not SSH. `127.0.0.1` avoids localhost IPv6 selection. For MSYS tools use `/dev/null` instead of Windows `NUL`; the scripts choose the null device according to the platform/tool path.
 
 ## Captured QNX benchmarks — before priority isolation
 

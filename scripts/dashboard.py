@@ -3,16 +3,33 @@ import argparse
 from collections import deque
 from datetime import datetime, timezone
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent.parent
-SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
-OPTIONS = ["-F", "NUL", "-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256",
-           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL",
-           "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", "2222", "root@127.0.0.1"]
+SSH = None
+OPTIONS = []
+
+
+def configure_ssh(host, port):
+    global SSH, OPTIONS
+    SSH = shutil.which("ssh")
+    if not SSH and os.name == "nt" and os.environ.get("SystemRoot"):
+        fallback = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
+        if fallback.is_file():
+            SSH = str(fallback)
+    if not SSH:
+        raise RuntimeError("ssh not found. Install OpenSSH or add ssh to PATH.")
+    normalized = SSH.replace("\\", "/").lower()
+    null = "/dev/null" if os.name != "nt" or any(x in normalized for x in ("msys", "cygwin", "/usr/bin/")) else "NUL"
+    OPTIONS = ["-F", null, "-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256",
+               "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={null}",
+               "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-p", str(port), f"root@{host}"]
+    state.update(target_host=host, target_port=port)
 SCENARIOS = {"idle": (0, "none"), "stress": (4, "none"),
              "malformed": (0, "malformed"), "dropout": (0, "dropout")}
 lock = threading.Lock()
@@ -103,7 +120,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--target-host", default=os.environ.get("AEGIS_TARGET_HOST", "127.0.0.1"))
+    parser.add_argument("--target-port", type=int, default=os.environ.get("AEGIS_TARGET_PORT", "2222"))
     args = parser.parse_args()
+    if not 1 <= args.target_port <= 65535 or not 1 <= args.port <= 65535:
+        parser.error("Ports must be between 1 and 65535")
+    configure_ssh(args.target_host, args.target_port)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"AEGIS-CAN dashboard: http://127.0.0.1:{args.port}", flush=True)
     try:

@@ -1,9 +1,21 @@
 """Integration verification against a running dashboard and QNX pipeline."""
 import json
+import argparse
+import os
 import time
 import urllib.request
 
-BASE = "http://127.0.0.1:8080"
+parser = argparse.ArgumentParser(description="Verify a running dashboard and its configured QNX SSH target")
+parser.add_argument("--port", type=int, default=8080, help="Local dashboard HTTP port")
+parser.add_argument("--target-host", default=os.environ.get("AEGIS_TARGET_HOST", "127.0.0.1"))
+parser.add_argument("--target-port", type=int, default=os.environ.get("AEGIS_TARGET_PORT", "2222"))
+args = parser.parse_args()
+if not 1 <= args.port <= 65535 or not 1 <= args.target_port <= 65535:
+    parser.error("Ports must be between 1 and 65535")
+BASE = f"http://127.0.0.1:{args.port}"
+config = json.load(urllib.request.urlopen(BASE + "/api/state", timeout=10))
+if (config.get("target_host"), config.get("target_port")) != (args.target_host, args.target_port):
+    parser.error("Dashboard SSH target differs from requested target; restart dashboard with matching --target-host/--target-port")
 for scenario in ("idle", "stress", "malformed", "dropout"):
     request = urllib.request.Request(
         BASE + "/api/run", data=json.dumps({"scenario": scenario, "samples": 200}).encode(),
