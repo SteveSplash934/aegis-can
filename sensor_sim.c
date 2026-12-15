@@ -1,86 +1,98 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
 #include "aegis_proto.h"
 
-static volatile int run_stress = 0;
-
-void *cpu_stress_worker(void *arg) {
+static atomic_int running = 1;
+static void *stress(void *arg) {
     (void)arg;
-    volatile uint64_t sink = 0;
-    while (1) {
-        if (run_stress) {
-            for (int i = 0; i < 100000; i++) sink += (uint64_t)i * 2654435761ULL;
-        } else {
-            usleep(10000);
-        }
+    volatile uint64_t sink = 1;
+    while (atomic_load(&running)) {
+        for (int i = 0; i < 10000; ++i) sink = sink * 1664525 + 1013904223;
     }
     return NULL;
 }
-
+static int number(const char *s, int max) {
+    char *end; long n = strtol(s, &end, 10);
+    if (!*s || *end || n < 0 || n > max) { fprintf(stderr, "Invalid number: %s\n", s); exit(2); }
+    return (int)n;
+}
 int main(int argc, char **argv) {
-    int stress_threads = (argc > 1) ? atoi(argv[1]) : 0;
-    if (stress_threads > 0) {
-        run_stress = 1;
-        for (int i = 0; i < stress_threads; i++) {
-            pthread_t tid;
-            pthread_create(&tid, NULL, cpu_stress_worker, NULL);
-            pthread_detach(tid);
-        }
-        printf("[sensor_sim] Spawned %d background CPU stress threads\n", stress_threads);
+    int threads = 0, samples = 200;
+    const char *fault = "none";
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--stress") && i + 1 < argc) threads = number(argv[++i], 32);
+        else if (!strcmp(argv[i], "--samples") && i + 1 < argc) samples = number(argv[++i], 1000000);
+        else if (!strcmp(argv[i], "--fault") && i + 1 < argc) fault = argv[++i];
+        else { fprintf(stderr, "Usage: sensor_sim [--stress 0..32] [--samples N] [--fault none|dropout|malformed]\n"); return 2; }
     }
-
-    int fd = open(VCAN_DEV_PATH, O_RDWR);
-    if (fd < 0) { perror("open /dev/vcan0"); return EXIT_FAILURE; }
-
-    int coid = name_open(AEB_SERVER_NAME, 0);
-    if (coid < 0) { perror("name_open aegis_aeb_ctrl"); return EXIT_FAILURE; }
-
-    uint16_t dist = 4500;
-    uint16_t speed = 95;
-    int step = 0;
-
-    while (1) {
-        // Simulate approaching obstacle every ~40 cycles
-        dist = (dist > 400) ? (dist - 120) : 4500;
-
-        can_frame_t tx = {
-            .can_id = CAN_ID_RADAR_OBSTACLE,
-            .dlc = 4,
-            .data = { (uint8_t)(dist >> 8), (uint8_t)(dist & 0xFF),
-                      (uint8_t)(speed >> 8), (uint8_t)(speed & 0xFF) }
-        };
-
-        // 1. Write frame into custom /dev/vcan0 driver
-        write(fd, &tx, sizeof(tx));
-
-        // 2. Read timestamped CAN frame from /dev/vcan0
-        can_frame_t rx;
-        if (read(fd, &rx, sizeof(rx)) == sizeof(rx)) {
-            aeb_msg_t msg = { .type = MSG_TYPE_CAN_FRAME, .frame = rx };
-            aeb_reply_t rep;
-            // 3. Synchronous QNX MsgSend to SCHED_FIFO AEB controller
-            if (MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep)) == 0) {
-                if (step % 5 == 0 || rep.aeb_engaged) {
-                    printf("{\"cycle\":%llu,\"dist_cm\":%u,\"speed_kmh\":%u,\"aeb\":%u,\"brake_pct\":%u,\"lat_us\":%.2f,\"min_us\":%.2f,\"max_us\":%.2f,\"trips\":%llu}\n",
-                           (unsigned long long)rep.total_cycles,
-                           rep.distance_cm, rep.speed_kmh,
-                           rep.aeb_engaged, rep.brake_pressure_pct,
-                           rep.last_latency_ns / 1000.0,
-                           rep.min_latency_ns / 1000.0,
-                           rep.max_latency_ns / 1000.0,
-                           (unsigned long long)rep.hazard_trips);
-                    fflush(stdout);
+    if (strcmp(fault, "none") && strcmp(fault, "dropout") && strcmp(fault, "malformed")) return 2;
+    int fd = open(VCAN_DEV_PATH, O_RDWR), coid = name_open(AEB_SERVER_NAME, 0);
+    if (fd < 0 || coid < 0) { perror("connect"); return 1; }
+    struct vcan_stats before, stats;
+    if (devctl(fd, IOCTL_VCAN_GET_STATS, &before, sizeof(before), NULL)) return 1;
+    pthread_t tids[32];
+    for (int i = 0; i < threads; ++i) {
+        int err = pthread_create(&tids[i], NULL, stress, NULL);
+        if (err) { fprintf(stderr, "pthread_create: %s\n", strerror(err)); return 1; }
+    }
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    uint64_t accepted = 0, rejected = 0, dropouts = 0;
+    for (int step = 0; step < samples; ++step) {
+        unsigned dist = 4500 - (step % 36) * 120;
+        unsigned speed = 95;
+        if (!strcmp(fault, "dropout") && step % 40 >= 20 && step % 40 < 30) {
+            dropouts++;
+            printf("{\"event\":\"dropout\",\"step\":%d,\"stress\":%d}\n", step, threads);
+        } else {
+            can_frame_t frame = { .can_id = CAN_ID_RADAR_OBSTACLE, .dlc = 4,
+                .data = {dist >> 8, dist & 255, speed >> 8, speed & 255} };
+            int malformed = !strcmp(fault, "malformed") && step % 10 == 0;
+            if (malformed) frame.dlc = 9;
+            ssize_t n = write(fd, &frame, sizeof(frame));
+            if (malformed) {
+                if (n != -1 || errno != EINVAL) { fprintf(stderr, "Malformed frame accepted\n"); return 1; }
+                rejected++;
+                printf("{\"event\":\"rejected\",\"step\":%d}\n", step);
+            } else {
+                if (n != sizeof(frame) || read(fd, &frame, sizeof(frame)) != sizeof(frame) || frame.can_id != CAN_ID_RADAR_OBSTACLE) return 1;
+                aeb_msg_t msg = { .type = MSG_TYPE_CAN_FRAME, .frame = frame };
+                aeb_reply_t rep;
+                if (MsgSend(coid, &msg, sizeof(msg), &rep, sizeof(rep)) == -1) { perror("MsgSend"); return 1; }
+                if (read(fd, &frame, sizeof(frame)) != sizeof(frame) || frame.can_id != CAN_ID_BRAKE_ACTUATOR || frame.dlc != 1 || frame.data[0] != rep.brake_pressure_pct) {
+                    fprintf(stderr, "Actuator read-back mismatch\n"); return 1;
                 }
+                accepted++;
+                if (devctl(fd, IOCTL_VCAN_GET_STATS, &stats, sizeof(stats), NULL)) return 1;
+                printf("{\"event\":\"sample\",\"step\":%d,\"stress\":%d,\"dist_cm\":%u,\"speed_kmh\":%u,\"aeb\":%u,\"brake_pct\":%u,\"lat_us\":%.3f,\"tx\":%llu,\"rx\":%llu,\"dropped\":%llu,\"rejected\":%llu}\n",
+                    step, threads, rep.distance_cm, rep.speed_kmh, rep.aeb_engaged, rep.brake_pressure_pct,
+                    rep.last_latency_ns / 1000.0, (unsigned long long)stats.tx_frames,
+                    (unsigned long long)stats.rx_frames, (unsigned long long)stats.dropped_frames,
+                    (unsigned long long)stats.rejected_frames);
             }
         }
-        step++;
-        usleep(50000); // 20 Hz sensor loop
+        fflush(stdout);
+        deadline.tv_nsec += 50000000;
+        if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
     }
-    return EXIT_SUCCESS;
+    atomic_store(&running, 0);
+    for (int i = 0; i < threads; ++i) pthread_join(tids[i], NULL);
+    if (devctl(fd, IOCTL_VCAN_GET_STATS, &stats, sizeof(stats), NULL)) return 1;
+    int ok = stats.tx_frames - before.tx_frames == accepted * 2 &&
+             stats.rx_frames - before.rx_frames == accepted * 2 &&
+             stats.rejected_frames - before.rejected_frames == rejected &&
+             stats.dropped_frames == before.dropped_frames;
+    printf("{\"event\":\"summary\",\"accepted\":%llu,\"rejected\":%llu,\"dropouts\":%llu,\"stats_ok\":%s}\n",
+        (unsigned long long)accepted, (unsigned long long)rejected, (unsigned long long)dropouts, ok ? "true" : "false");
+    name_close(coid); close(fd);
+    return ok ? 0 : 1;
 }

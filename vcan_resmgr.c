@@ -24,6 +24,8 @@ int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) {
     if ((status = iofunc_read_verify(ctp, msg, ocb, NULL)) != EOK) return status;
     if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) return ENOSYS;
 
+    if (msg->i.nbytes < sizeof(can_frame_t)) return EINVAL;
+
     if (count == 0) {
         _IO_SET_READ_NBYTES(ctp, 0);
         return _RESMGR_NPARTS(0);
@@ -33,11 +35,12 @@ int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) {
     tail = (tail + 1) % RING_SIZE;
     count--;
     stats.rx_frames++;
-    stats.last_rx_cycles = ClockCycles();
+    stats.last_rx_ns = monotonic_ns();
 
-    SETIOV(ctp->iov, &frame, sizeof(frame));
     _IO_SET_READ_NBYTES(ctp, sizeof(frame));
-    return _RESMGR_NPARTS(1);
+    /* Reply before the stack-local frame goes out of scope. */
+    MsgReply(ctp->rcvid, sizeof(frame), &frame, sizeof(frame));
+    return _RESMGR_NOREPLY;
 }
 
 int io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
@@ -48,12 +51,20 @@ int io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
     if (msg->i.nbytes != sizeof(can_frame_t)) return EINVAL;
 
     can_frame_t frame;
-    resmgr_msgread(ctp, &frame, sizeof(frame), sizeof(msg->i));
-    frame.tx_cycles = ClockCycles();
+    if (resmgr_msgread(ctp, &frame, sizeof(frame), sizeof(msg->i)) != sizeof(frame)) return EINVAL;
+    if (frame.dlc > 8 || frame.can_id > 0x7ff ||
+        (frame.can_id == CAN_ID_RADAR_OBSTACLE && frame.dlc != 4) ||
+        (frame.can_id == CAN_ID_BRAKE_ACTUATOR && frame.dlc != 1)) {
+        stats.rejected_frames++;
+        return EINVAL;
+    }
+    frame.ingress_ns = monotonic_ns();
+    if (!frame.ingress_ns) return EIO;
 
     if (count == RING_SIZE) {
         tail = (tail + 1) % RING_SIZE;
         count--;
+        stats.dropped_frames++;
     }
     ring[head] = frame;
     head = (head + 1) % RING_SIZE;
@@ -70,6 +81,7 @@ int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
 
     switch (msg->i.dcmd) {
         case IOCTL_VCAN_GET_STATS: {
+            if (msg->i.nbytes < sizeof(stats)) return EINVAL;
             struct vcan_stats *out = _DEVCTL_DATA(msg->o);
             *out = stats;
             memset(&msg->o, 0, sizeof(msg->o));

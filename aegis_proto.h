@@ -2,6 +2,13 @@
 #define AEGIS_PROTO_H
 
 #include <stdint.h>
+#include <time.h>
+
+static inline uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 #include <devctl.h>
 #include <sys/iomsg.h>
 
@@ -22,13 +29,15 @@ typedef struct {
     uint32_t can_id;
     uint8_t  dlc;
     uint8_t  data[8];
-    uint64_t tx_cycles;
+    uint64_t ingress_ns;
 } can_frame_t;
 
 struct vcan_stats {
     uint64_t rx_frames;
     uint64_t tx_frames;
-    uint64_t last_rx_cycles;
+    uint64_t last_rx_ns;
+    uint64_t dropped_frames;
+    uint64_t rejected_frames;
 };
 
 typedef struct {
