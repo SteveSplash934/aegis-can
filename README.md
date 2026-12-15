@@ -1,0 +1,183 @@
+# AEGIS-CAN
+
+**A QNX Neutrino 8.0 microkernel autonomous emergency braking demonstrator**, built in C with a virtual CAN resource manager, native synchronous IPC, and a dependency-free Python telemetry dashboard.
+
+When radar distance falls below **1,200 cm** and speed exceeds **20 km/h**, the controller writes a **100% brake command** to the virtual bus. Otherwise it writes 0%. Every successful exchange verifies the actuator frame and exposes device counters.
+
+## Purpose and scope
+
+Automotive safety functions need predictable scheduling, explicit communication contracts, and fault containment. QNX places drivers and services in separate user-space processes, so a driver fault need not become a kernel fault. Native IPC and priority-aware scheduling support architectures in which critical work can be prioritized and failures isolated.
+
+These are useful building blocks for ASIL-oriented engineering, **not an ASIL certification of this application**. This hackathon project has no physical CAN controller, vehicle actuator, stale-sensor watchdog, redundant safety path, or established worst-case execution-time bound. Its decision rule is intentionally simple rather than a production stopping-distance model.
+
+**Measured status:** the complete functional pipeline passes on QNX 8.0. The current two-vCPU QEMU environment does **not** meet a sub-millisecond latency target, particularly under CPU stress. Results below report the actual measurements.
+
+## Architecture
+
+```text
+ QNX guest                                              Windows host
+ ┌─────────────────────────┐
+ │ sensor_sim              │
+ │ 20 Hz nominal releases  │
+ │ 0 / 4 stress workers    │
+ │ fault injection         │
+ └──────┬─────────▲────────┘
+        │ write   │ read timestamped radar
+        ▼         │
+ ┌─────────────────────────┐
+ │ /dev/vcan0              │◄───────────────┐
+ │ vcan_resmgr             │               │ write CAN 0x080
+ │ user-space char driver  │               │ brake pressure
+ │ 64-frame FIFO ring      │       ┌───────┴──────────────────┐
+ │ monotonic ingress time  │       │ aeb_controller           │
+ │ devctl diagnostics     │       │ SCHED_FIFO priority 62   │
+ └─────────────────────────┘       │ MsgReceive → decide      │
+                                  │ → write brake → MsgReply │
+ sensor_sim ── MsgSend(radar) ────►│ name: aegis_aeb_ctrl      │
+            ◄── reply telemetry ──└──────────────────────────┘
+      │
+      ├─ read and verify actuator frame from /dev/vcan0
+      ├─ devctl: verify counters
+      └─ JSON stdout ── SSH :2222 ───────────────► Python HTTP server
+                                                  │ polling /api/state
+                                                  ▼
+                                             127.0.0.1:8080
+                                             plots + scenario controls
+```
+
+The sensor process is both producer and bridge: it reads the radar frame back from the device and forwards it through native IPC. This is a single-consumer FIFO demonstration, not broadcast CAN or simulated CAN arbitration. `MsgSend` blocks until the controller replies; native IPC is not claimed to be zero-copy.
+
+The resource manager uses one dispatch thread to serialize ring ownership. At capacity it drops the oldest frame and increments a diagnostic counter. Empty reads return zero bytes. The normal demo drains both radar and actuator frames each cycle, so no backlog is expected.
+
+## Stack
+
+| Component | Verified environment |
+|---|---|
+| Guest | QNX Neutrino 8.0.0, x86_64 |
+| Toolchain | QNX SDP 8.0, `qcc -Vgcc_ntox86_64 -O2 -Wall -Wextra` |
+| Emulator | Windows QEMU, two vCPUs, `-cpu max`, 1 GiB RAM |
+| Networking | Virtio NIC (`vtnet0`), user networking, host TCP 2222 → guest 22 |
+| Host | Windows, PowerShell, Windows OpenSSH, Python 3.13.15 |
+| Dependencies | Python standard library only; QNX pthreads are integrated into libc |
+
+## Protocol and diagnostics
+
+`aegis_proto.h` is the shared native ABI contract. All guest binaries must be rebuilt together. This is **not** a portable packed network serialization: C structure padding and native integer layout apply between these same-architecture processes.
+
+`can_frame_t` contains `uint32_t can_id`, `uint8_t dlc`, `uint8_t data[8]`, and `uint64_t ingress_ns`. The resource manager replaces the timestamp on successful write using `CLOCK_MONOTONIC`.
+
+| CAN ID | Meaning | Payload |
+|---|---|---|
+| `0x101` | Radar obstacle | DLC 4: bytes 0–1 distance in cm, bytes 2–3 speed in km/h; both unsigned big-endian 16-bit |
+| `0x102` | Reserved auxiliary wheel-speed ID | Declared; no independent wheel-speed producer implemented |
+| `0x080` | Brake actuator command | DLC 1: byte 0 pressure, demo emits 0 or 100 |
+
+The device rejects IDs above `0x7ff`, DLC above 8, radar DLC other than 4, and actuator DLC other than 1. Invalid semantic frames increment `rejected_frames` and return `EINVAL`.
+
+| Interface | Contract |
+|---|---|
+| `IOCTL_VCAN_GET_STATS` | `__DIOF(_DCMD_MISC, 1, struct vcan_stats)` |
+| `IOCTL_VCAN_RESET_STATS` | `__DION(_DCMD_MISC, 2)`; resets counters, not queue contents |
+| `MSG_TYPE_CAN_FRAME` | `_IO_MAX + 1`; native message type plus radar frame |
+| `MSG_TYPE_GET_TELEMETRY` | `_IO_MAX + 2`; returns current controller state |
+
+Stats are 64-bit `rx_frames` (frames read), `tx_frames` (frames accepted by write), `last_rx_ns`, `dropped_frames`, and `rejected_frames`. The reply includes brake state, distance, speed, last/min/max latency, processed count (`total_cycles`, a legacy field name—not CPU cycles), and transitions into braking (`hazard_trips`).
+
+Each accepted sensor update must produce **two writes and two reads**: radar plus actuator. The simulator checks counter deltas at completion and exits nonzero if the expected accounting fails.
+
+## Build on Windows
+
+Prerequisites: licensed/working QNX SDP 8.0, existing bootable QNX image with authorized SSH key, QEMU, Python, and Windows OpenSSH. No package installation is required by the demo.
+
+From the repository root in PowerShell:
+
+```powershell
+cmd /c 'call C:\Users\iamstevesplash\qnx800\qnxsdp-env.bat >nul && make'
+```
+
+Outputs are `output/vcan_resmgr`, `output/aeb_controller`, and `output/sensor_sim`. Do not add `-lpthread`: QNX supplies pthread APIs in libc. `make clean` removes compiled outputs. Both `output/` and local engineering notes under `@docs/` are ignored by Git.
+
+## Boot QNX
+
+The provided runner assumes existing images under `C:\qnx_target\output`. To start QEMU manually:
+
+```powershell
+Set-Location C:\qnx_target
+& 'C:\Program Files\qemu\qemu-system-x86_64.exe' `
+  -smp 2 -cpu max -m 1G `
+  -drive file=output/disk-qemu.vmdk,if=ide,id=drv0 `
+  -kernel output/ifs.bin `
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 `
+  -device virtio-net-pci,netdev=net0 -nographic
+```
+
+Use virtio rather than e1000 for this image's `vtnet0` startup configuration. Windows QEMU does not support the Linux `rng-random,filename=/dev/urandom` option generated by some image launch scripts.
+
+## One-command demo
+
+From the repository root, with QNX already running:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1
+```
+
+Or use `-Boot` to launch the existing image first. The runner checks for an existing QEMU process before booting. The optional cold-boot branch is supplied but was not exercised during the captured verification; the existing-guest path was verified.
+
+Open **http://127.0.0.1:8080**. Choose Idle, 4 stress threads, Malformed DLC, or Sensor dropout. Each button starts 200 nominal 50 ms release slots. Runs are serialized; controls become available again when the current run ends. Overloaded runs can take longer than 10 seconds.
+
+The UI displays brake commands, distance/speed curves, latency jitter, p95/max, device counters, and fault-event counts. Speed is a constant 95 km/h stimulus, not a braking physics model. Raw JSONL and stderr are saved to `output/demo-<UTC>-<scenario>.*`.
+
+Use `-NoDashboard` for build/deploy/smoke verification only. Start just the dashboard with `python scripts/dashboard.py` once services are running. Ctrl+C stops the host server; an already-running finite guest scenario may continue to completion. Do not run another simulator concurrently against this single-consumer transport.
+
+### Manual SSH and deployment
+
+```powershell
+$opts = @('-F','NUL','-c','aes128-ctr','-o','MACs=hmac-sha2-256',
+          '-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL')
+$ssh = 'C:\Windows\System32\OpenSSH\ssh.exe'
+$scp = 'C:\Windows\System32\OpenSSH\scp.exe'
+& $ssh @opts -p 2222 root@127.0.0.1 'slay -f sensor_sim; slay -f aeb_controller; slay -f vcan_resmgr; true'
+& $scp -O @opts -P 2222 output/vcan_resmgr output/aeb_controller output/sensor_sim root@127.0.0.1:/tmp/
+& $ssh @opts -p 2222 root@127.0.0.1 'chmod +x /tmp/vcan_resmgr /tmp/aeb_controller /tmp/sensor_sim; /tmp/vcan_resmgr >/tmp/vcan.log 2>&1 & sleep 1; /tmp/aeb_controller >/tmp/aeb.log 2>&1 & sleep 1; /tmp/sensor_sim --samples 200 --stress 0'
+& $ssh @opts -p 2222 root@127.0.0.1 '/tmp/sensor_sim --samples 200 --stress 4'
+& $ssh @opts -p 2222 root@127.0.0.1 '/tmp/sensor_sim --samples 80 --fault malformed'
+& $ssh @opts -p 2222 root@127.0.0.1 '/tmp/sensor_sim --samples 80 --fault dropout'
+```
+
+These host-key options are for the local disposable guest. `-O` applies to SCP, not SSH. `127.0.0.1` avoids localhost IPv6 selection. For MSYS tools use `/dev/null` instead of Windows `NUL`; the runner explicitly selects Windows OpenSSH.
+
+## Captured QNX benchmarks
+
+Captured December 15, 2026 on the existing two-vCPU QNX 8.0 guest. Each benchmark contains 200 accepted samples with no warm-up exclusions. p95 uses the nearest-rank method. Values are **microseconds**.
+
+| Scenario | Samples | Minimum | Mean | p95 | Maximum |
+|---|---:|---:|---:|---:|---:|
+| Idle / 0 stress workers | 200 | 685.006 | 6,564.047 | 25,657.845 | 123,497.890 |
+| 4 CPU stress workers | 200 | 43,485.337 | 104,267.115 | 202,595.566 | 468,919.358 |
+
+Both runs completed with `stats_ok=true`, exactly 400 device writes and 400 reads, and zero dropped/rejected frames. Stress workers run arithmetic loops; per-core utilization was not measured, so full CPU saturation is not asserted.
+
+**Measurement boundary:** timestamp taken by the resource manager when accepting radar → controller timestamp after successful actuator `write()` return. This includes radar read-back, IPC delivery, decision, and actuator device write. It excludes sensor generation, actuator read-back verification, telemetry serialization, SSH transport, and browser rendering. It measures virtual command delivery, not physical braking.
+
+`CLOCK_MONOTONIC` removes application-level raw-TSC subtraction across vCPUs and the old `delta_cycles * 1e9` overflow. Nanosecond representation is not a claim of nanosecond accuracy. QNX FIFO priority does not bound Windows scheduling or QEMU emulation delays. The results demonstrate functionality and quantify this environment's jitter; they do not prove deterministic sub-millisecond behavior or a hard-real-time bound.
+
+### Fault-injection results
+
+| Scenario | Attempted slots | Accepted | Fault events | Result |
+|---|---:|---:|---:|---|
+| Malformed DLC | 80 | 72 | 8 rejected | DLC 9 every tenth slot returns `EINVAL`; no actuator generated for those frames; counters pass |
+| Sensor dropout | 80 | 60 | 20 skipped | Ten missing updates per 40 slots; pipeline resumes; counters pass |
+
+During dropout the last actuator command persists. There is no sensor-expiry timeout or automatic fail-safe braking. Fault injection demonstrates rejection and missing-data behavior, not recovery certification.
+
+## Verification and engineering lessons
+
+- All three programs cross-compiled with `-Wall -Wextra` without warnings.
+- Live guest benchmark and fault runs exited zero and verified actuator payloads plus exact counter deltas.
+- PowerShell build/deploy/restart path passed its two-sample guest smoke check.
+- Dashboard HTTP integration exercised all four scenarios against QNX: 40/40 accepted for idle/stress, 36 accepted + 4 rejected for malformed, 30 accepted + 10 skipped for dropout. All counters passed.
+- Python syntax validation passed and HTML delivery was checked. Interactive browser rendering was not part of this verification.
+- Resource-manager read replies are sent while frame storage is still valid, avoiding an iovec referring to an expired stack variable.
+- Controller handles the named-channel connection handshake and disconnect pulses, validates radar messages, and refuses to run if FIFO scheduling cannot be established.
+
+Next engineering steps: measure on native QNX hardware; instrument deadline overruns and CPU utilization; define stale-sensor safety behavior; add supervised service recovery; validate overload and concurrent-client handling; integrate a physical CAN driver and actuator model.
