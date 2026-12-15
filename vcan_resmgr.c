@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sched.h>
 #include <devctl.h>
 #include <sys/iofunc.h>
 #include <sys/dispatch.h>
@@ -98,6 +99,10 @@ int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
 }
 
 int main(void) {
+    struct sched_param param = { .sched_priority = 45 };
+    if (sched_setscheduler(0, SCHED_FIFO, &param) == -1) {
+        perror("vcan FIFO 45"); return EXIT_FAILURE;
+    }
     dispatch_t *dpp = dispatch_create();
     if (!dpp) { perror("dispatch_create"); return EXIT_FAILURE; }
 

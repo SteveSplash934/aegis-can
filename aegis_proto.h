@@ -14,6 +14,7 @@ static inline uint64_t monotonic_ns(void) {
 
 #define VCAN_DEV_PATH "/dev/vcan0"
 #define AEB_SERVER_NAME "aegis_aeb_ctrl"
+#define AEB_WATCHDOG_NS 150000000ULL
 
 #define CAN_ID_RADAR_OBSTACLE  0x101
 #define CAN_ID_WHEEL_SPEED     0x102
@@ -55,6 +56,9 @@ typedef struct {
     uint64_t max_latency_ns;
     uint64_t total_cycles;
     uint64_t hazard_trips;
+    uint8_t watchdog_tripped;
+    uint64_t watchdog_trips;
+    uint64_t watchdog_age_ns;
 } aeb_reply_t;
 
 #endif
